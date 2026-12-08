@@ -108,9 +108,14 @@ public struct ConnectView: View {
 /// Renders from cache first and revalidates, because this is the screen people
 /// hammer and "instant then correct" is most of what makes an app feel native
 /// rather than like a website.
+///
+/// Two groups: the chats the user pinned, then the recents. They come from two
+/// requests because the list endpoint cannot say which of its rows are pinned
+/// (see `ChatListSections`), and pinning is a server-side toggle rather than a
+/// local flag, so the web UI and this app agree in both directions.
 public struct ChatListView: View {
     @Bindable private var session: SessionStore
-    @State private var chats: Resource<[ChatSummary]>
+    @State private var chats: Resource<ChatListSections>
     @State private var models: [ChatModel] = []
 
     /// Cache keys are per server: the app can point at any Open WebUI, and
@@ -124,7 +129,29 @@ public struct ChatListView: View {
     /// Set while a delete is in flight, so the list says so rather than sitting
     /// on a row that is already gone server-side.
     @State private var deleting: String?
-    @State private var deleteFailed: String?
+    /// Set while a pin toggle is in flight. Its own var rather than sharing
+    /// `deleting`, because the two must be able to refuse each other.
+    @State private var pinning: String?
+    /// The last mutation that failed, already phrased for the alert.
+    ///
+    /// One state var and one alert for both delete and pin: two `isPresented`
+    /// alerts attached to the same view is a known SwiftUI flake zone where
+    /// neither one reliably shows.
+    @State private var mutationError: MutationFailure?
+
+    /// Set when a refresh trigger (pull, backgrounding, the host's badge) fired
+    /// while a mutation had the drawer and was therefore skipped.
+    ///
+    /// Skipped is not the same as done: a mutation that *fails* does not
+    /// refetch, so without remembering the missed trigger the drawer sits stale
+    /// until the user pulls again. Drained when the mutation flag clears.
+    @State private var refreshSuppressed = false
+
+    /// A failed mutation, with the wording chosen by whoever failed.
+    private struct MutationFailure: Equatable {
+        let title: String
+        let message: String
+    }
 
     /// When set, the Notes row calls this instead of pushing inside this view's
     /// own navigation stack. The drawer is 84% of the screen wide, and Notes is a
@@ -168,11 +195,14 @@ public struct ChatListView: View {
     var onPick: ((String?) -> Void)? = nil
 
     /// The row's content, shared by the pushed and the picking presentations.
-    @ViewBuilder private func rowLabel(_ chat: ChatSummary) -> some View {
+    ///
+    /// `pinned` is passed in rather than read off `chat.pinned`, because the
+    /// list and search responses do not carry that key — see `isPinned(_:in:)`.
+    @ViewBuilder private func rowLabel(_ chat: ChatSummary, pinned: Bool) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack {
                 Text(chat.title).lineLimit(1)
-                if chat.pinned {
+                if pinned {
                     // The title already reads as pinned to anyone looking; the
                     // badge is decoration and a screen reader would only repeat it.
                     Image(systemName: "pin.fill")
@@ -189,6 +219,56 @@ public struct ChatListView: View {
         // has to be the hit target, as it is for a NavigationLink.
         .frame(maxWidth: .infinity, alignment: .leading)
         .contentShape(Rectangle())
+    }
+
+    /// Whether a row is one of the pinned ones, given the id set hoisted out of
+    /// `body`.
+    ///
+    /// Every row in the drawer — recents, pinned, and search hits alike — came
+    /// from a response with no `pinned` key, so this is the only way the badge
+    /// can be right for a chat found by search. The set is a parameter rather
+    /// than `sections.pinnedIDs` because that builds a fresh `Set` per call, and
+    /// a row asks once per row per render.
+    private func isPinned(_ chat: ChatSummary, in pinnedIDs: Set<String>) -> Bool {
+        chat.pinned || pinnedIDs.contains(chat.id)
+    }
+
+    /// One chat row: the tap target and its swipe actions, identical in the
+    /// Pinned section, in Recents, and in search results.
+    @ViewBuilder private func chatRow(_ chat: ChatSummary, pinnedIDs: Set<String>) -> some View {
+        let pinned = isPinned(chat, in: pinnedIDs)
+        Group {
+            if let onPick {
+                Button { onPick(chat.id) } label: { rowLabel(chat, pinned: pinned) }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("chatRow-\(chat.id)")
+            } else {
+                NavigationLink(value: chat.id) { rowLabel(chat, pinned: pinned) }
+            }
+        }
+        .swipeActions(edge: .trailing) {
+            // Not `role: .destructive`: that makes SwiftUI slide the row out
+            // the instant it is tapped, before the server has agreed to
+            // anything, so a failed delete left a row that had already
+            // vanished. The row now leaves when the list comes back without it.
+            Button {
+                delete(chat)
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+            .tint(.red)
+            // Listed after Delete on purpose: swipe actions fill outwards from
+            // the trailing edge, so this keeps Delete — the app's most-used
+            // action — flush to the thumb-side edge, with Pin deliberately
+            // behind it.
+            Button {
+                togglePin(chat, wasPinned: pinned)
+            } label: {
+                Label(pinned ? "Unpin" : "Pin", systemImage: pinned ? "pin.slash" : "pin")
+            }
+            .tint(.orange)
+            .accessibilityIdentifier("pinChat-\(chat.id)")
+        }
     }
 
     /// "4 hrs, 15 min" is a lot of noise under every row. The only thing the
@@ -208,7 +288,10 @@ public struct ChatListView: View {
     /// question twice, and the row animating out behind the prompt made the whole
     /// thing look broken.
     private func delete(_ chat: ChatSummary) {
-        guard deleting == nil else { return }
+        // A pin fired at a row that is on its way out would toggle an id the
+        // server is about to forget, and the other way round; either way the
+        // second call is 404 noise on top of an action the user cannot see.
+        guard deleting == nil, pinning == nil else { return }
         deleting = chat.id
         Task {
             do {
@@ -223,10 +306,60 @@ public struct ChatListView: View {
                 await chats.refresh()
                 onDeleted?(chat.id)
             } catch {
-                deleteFailed = error.localizedDescription
+                mutationError = MutationFailure(
+                    title: "Could not delete the chat", message: error.localizedDescription)
             }
             deleting = nil
+            await drainSuppressedRefresh()
         }
+    }
+
+    /// Pin or unpin, which is one request: the server route is a toggle, so the
+    /// app never asserts a wanted state, it asks for the flip and reads the
+    /// answer back. The state lives on the server, which is what makes it match
+    /// the web UI in both directions — and `wasPinned` is only ever used to word
+    /// the failure, never to compute the next state.
+    private func togglePin(_ chat: ChatSummary, wasPinned: Bool) {
+        guard pinning == nil, deleting == nil else { return }
+        pinning = chat.id
+        Task {
+            do {
+                _ = try await session.client.togglePinned(id: chat.id)
+                // Refetch rather than splice: the pin lives on the server, and
+                // the refresh is what moves the row between sections and lights
+                // or kills the badge on every other row, exactly as it will in
+                // the browser. Splicing a local flag would leave the drawer
+                // disagreeing with the server until the next refresh.
+                await chats.refresh()
+                // The flat search list is a separate response that the refetch
+                // above does not touch, so a pin toggled from a search hit
+                // would keep its old badge until the query changed.
+                if !query.isEmpty { await runSearch(query) }
+            } catch {
+                mutationError = MutationFailure(
+                    title: wasPinned ? "Could not unpin that chat" : "Could not pin that chat",
+                    message: error.localizedDescription)
+            }
+            pinning = nil
+            await drainSuppressedRefresh()
+        }
+    }
+
+    /// Does the refresh a trigger asked for while a mutation had the drawer, if
+    /// one is owed. Cheap when it is not.
+    private func drainSuppressedRefresh() async {
+        guard refreshSuppressed else { return }
+        refreshSuppressed = false
+        await chats.refresh()
+    }
+
+    /// Runs a search and installs the hits, unless the answer is already stale:
+    /// the query moved on while the request was out, or the caller was
+    /// cancelled on the way back.
+    private func runSearch(_ text: String) async {
+        guard let found = try? await session.client.searchChats(text) else { return }
+        guard !Task.isCancelled, query == text else { return }
+        searchResults = found
     }
 
     public init(
@@ -259,15 +392,26 @@ public struct ChatListView: View {
         #endif
         // Writing through to the disk on every successful refresh means the next
         // launch has a list to show before the network has answered at all.
-        let key = DiskCache.key("chats", host: session.client.server.baseURL.host ?? "local")
+        // Recents keep the key and the element type they always had, so a cache
+        // written by an older build still decodes and a cold launch still has
+        // its chats; the pinned group is a second key because it is a second
+        // request.
+        let host = session.client.server.baseURL.host ?? "local"
+        let chatsKey = DiskCache.key("chats", host: host)
+        let pinnedKey = DiskCache.key("chatsPinned", host: host)
+        let client = session.client
         _chats = State(initialValue: Resource(load: {
-            let list = try await session.client.chatList()
-            DiskCache.save(list, key: key)
-            return list
+            // Two requests, in parallel, with the failure rules next to them
+            // rather than here — see `ChatDrawerLoader`.
+            try await ChatDrawerLoader.load(
+                client: client, chatsKey: chatsKey, pinnedKey: pinnedKey)
         }))
     }
 
     public var body: some View {
+        // Once per render, not once per row: `pinnedIDs` builds a Set, and every
+        // row in both sections asks it whether to wear the badge.
+        let pinnedIDs = sections.pinnedIDs
         Group {
             if chats.isLoading && chats.data == nil {
                 ContentUnavailableView("Loading…", systemImage: "ellipsis")
@@ -318,31 +462,22 @@ public struct ChatListView: View {
                         }
                     }
 
+                    // The pinned group only exists when there is something in
+                    // it and nothing has been typed: a header over an empty
+                    // group is noise, and a lone "Pinned" section above a list
+                    // of search hits is a section of one pretending to be a
+                    // group. Search results stay one flat list.
+                    if query.isEmpty, !sections.pinned.isEmpty {
+                        Section("Pinned") {
+                            ForEach(sections.pinned) { chat in
+                                chatRow(chat, pinnedIDs: pinnedIDs)
+                            }
+                        }
+                    }
+
                     Section("Recents") {
                         ForEach(visible) { chat in
-                            Group {
-                                if let onPick {
-                                    Button { onPick(chat.id) } label: { rowLabel(chat) }
-                                        .buttonStyle(.plain)
-                                        .accessibilityIdentifier("chatRow-\(chat.id)")
-                                } else {
-                                    NavigationLink(value: chat.id) { rowLabel(chat) }
-                                }
-                            }
-                            .swipeActions(edge: .trailing) {
-                                // Not `role: .destructive`: that makes SwiftUI
-                                // slide the row out the instant it is tapped,
-                                // before the server has agreed to anything, so a
-                                // failed delete left a row that had already
-                                // vanished. The row now leaves when the list comes
-                                // back without it.
-                                Button {
-                                    delete(chat)
-                                } label: {
-                                    Label("Delete", systemImage: "trash")
-                                }
-                                .tint(.red)
-                            }
+                            chatRow(chat, pinnedIDs: pinnedIDs)
                         }
                     }
                 }
@@ -358,13 +493,13 @@ public struct ChatListView: View {
                             .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
                     }
                 }
-                .alert("Could not delete the chat", isPresented: Binding(
-                    get: { deleteFailed != nil },
-                    set: { if !$0 { deleteFailed = nil } })
+                .alert(mutationError?.title ?? "", isPresented: Binding(
+                    get: { mutationError != nil },
+                    set: { if !$0 { mutationError = nil } })
                 ) {
-                    Button("OK", role: .cancel) { deleteFailed = nil }
+                    Button("OK", role: .cancel) { mutationError = nil }
                 } message: {
-                    Text(deleteFailed ?? "")
+                    Text(mutationError?.message ?? "")
                 }
             }
         }
@@ -389,11 +524,19 @@ public struct ChatListView: View {
             try? await Task.sleep(for: .milliseconds(250))
             guard !Task.isCancelled else { return }
             let text = query
-            if let found = try? await session.client.searchChats(text), !Task.isCancelled {
-                searchResults = found
-            }
+            await runSearch(text)
         }
-        .refreshable { await chats.refresh() }
+        .refreshable {
+            // Guarded like the two automatic refreshes: a pull that starts
+            // while a pin or delete is in flight can answer after it and put
+            // the row back on screen. Remembered rather than dropped, so a
+            // mutation that fails still gets the refresh the user asked for.
+            guard pinning == nil, deleting == nil else {
+                refreshSuppressed = true
+                return
+            }
+            await chats.refresh()
+        }
         .onChange(of: scenePhase) { _, phase in
             // Coming back to the app is when the list has most likely gone stale —
             // a chat started in the browser, one deleted elsewhere — and it is
@@ -406,6 +549,14 @@ public struct ChatListView: View {
             // frame after resuming re-parses the entire transcript — the exact cost
             // the cache exists to remove, moved to the most visible moment.
             guard phase == .active else { return }
+            // Not while a mutation is in flight: a GET that started before the
+            // POST can answer after it and visibly undo the row under the
+            // finger. Remembered instead of dropped, so a failed mutation does
+            // not leave the drawer stale until the next trigger.
+            guard pinning == nil, deleting == nil else {
+                refreshSuppressed = true
+                return
+            }
             Task { await chats.refresh() }
         }
         .task(id: refreshBadge) {
@@ -414,14 +565,24 @@ public struct ChatListView: View {
             // the app looking broken while a slow server thinks.
             if let cached = DiskCache.load([ChatSummary].self,
                                            key: DiskCache.key("chats", host: host)) {
-                chats.seed(cached)
+                chats.seed(ChatListSections(
+                    pinned: DiskCache.load([ChatSummary].self,
+                                           key: DiskCache.key("chatsPinned", host: host)) ?? [],
+                    recents: cached))
             }
             if models.isEmpty,
                let cached = DiskCache.load([ChatModel].self,
                                            key: DiskCache.key("models", host: host)) {
                 models = cached
             }
-            await chats.refresh()
+            // Same guard as the scenePhase refresh: the drawer opens by bumping
+            // this badge, and a GET that answers after a pin or delete POST
+            // would undo the row the user just acted on.
+            if pinning == nil, deleting == nil {
+                await chats.refresh()
+            } else {
+                refreshSuppressed = true
+            }
             if let fresh = try? await session.client.models(), !fresh.isEmpty {
                 models = fresh
                 DiskCache.save(fresh, key: DiskCache.key("models", host: host))
@@ -433,7 +594,7 @@ public struct ChatListView: View {
             // under investigation is a message the app rendered wrongly and
             // the only copy is on the server.
             if ProcessInfo.processInfo.environment["TIAI_DEBUG_DUMP"] != nil {
-                for chat in chats.data?.prefix(5) ?? [] {
+                for chat in (chats.data.map { $0.pinned + $0.recents } ?? []).prefix(5) {
                     _ = try? await session.client.chat(id: chat.id)
                 }
             }
@@ -478,8 +639,14 @@ public struct ChatListView: View {
         }
     }
 
+    /// The two groups as the server last described them.
+    private var sections: ChatListSections { chats.data ?? .empty }
+
+    /// The rows under "Recents": the server's recents while the field is empty,
+    /// the search hits while it is not. Hits are not split into the pinned group
+    /// even when one of them is pinned — the badge says so on the row.
     private var visible: [ChatSummary] {
-        query.isEmpty ? (chats.data ?? []) : searchResults
+        query.isEmpty ? sections.recents : searchResults
     }
 }
 

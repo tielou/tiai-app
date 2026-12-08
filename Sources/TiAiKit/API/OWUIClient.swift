@@ -124,10 +124,19 @@ public struct OWUIClient: Sendable {
                     method, server.api(path, query: query), bodyData: bodyData, timeout: timeout)
                 return try Self.validate(data, http, as: T.self)
             } catch {
+                // Cancellation arrives here as `.unreachable` (a cancelled
+                // URLSession request is a transport failure), and `.unreachable`
+                // counts as transient — so without this a cancelled caller
+                // leaves the ladder to burn its remaining attempts on a request
+                // nobody is waiting for any more.
+                if Task.isCancelled { throw CancellationError() }
                 last = error
                 let transient = (error as? APIError)?.isTransient ?? false
                 guard transient, attempt + 1 < attempts else { throw error }
-                try? await Task.sleep(for: .seconds(retryLadder[attempt]))
+                // Not `try?`: this sleep is where a cancellation that landed
+                // during the request would otherwise be swallowed, and the loop
+                // would take another attempt anyway.
+                try await Task.sleep(for: .seconds(retryLadder[attempt]))
             }
         }
         throw last
@@ -230,6 +239,13 @@ public struct OWUIClient: Sendable {
     }
     // MARK: - chats
 
+    /// The drawer's recents.
+    ///
+    /// No `include_pinned` here on purpose. That flag only removes the server's
+    /// "exclude pinned" filter; the row model (`ChatTitleIdResponse`) still has
+    /// no `pinned` key, so pinned chats would arrive mixed in with nothing to
+    /// tell them apart. `pinnedChats()` is how the app learns which ids they
+    /// are.
     public func chatList() async throws -> [ChatSummary] {
         try await request("GET", "/chats/list")
     }
@@ -238,6 +254,14 @@ public struct OWUIClient: Sendable {
         try await request("GET", "/chats/search", query: ["text": text])
     }
 
+    /// The chats the user pinned, in `updated_at desc` order, already scoped to
+    /// this user and already without archived and internal chats.
+    ///
+    /// This exists as a second request only because the list endpoint cannot
+    /// name its pinned rows — see `ChatListSections`. Callers that cannot
+    /// afford the GET retry ladder should put a deadline on the wait rather
+    /// than a shorter `timeout:` on this call: a transient failure retries six
+    /// times, so only the wait is bounded. `ChatDrawerLoader` does.
     public func pinnedChats() async throws -> [ChatSummary] {
         try await request("GET", "/chats/pinned")
     }
@@ -302,6 +326,10 @@ public struct OWUIClient: Sendable {
     /// unpin/unarchive — so these report the new state rather than asserting a
     /// wanted one. Firing one blindly on appear would flicker the pin on every
     /// refresh.
+    ///
+    /// The pin toggle does not bump `updated_at` (the column has no `onupdate`),
+    /// so pinning a chat from the app does not reorder anything in the web UI or
+    /// back here — the state is the server's and both clients agree on it.
     public func togglePinned(id: String) async throws -> ChatDetail {
         try await request("POST", "/chats/\(id)/pin")
     }

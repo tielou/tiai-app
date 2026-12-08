@@ -52,6 +52,13 @@ public final class Resource<T: Sendable> {
         } catch let apiError as APIError where apiError.isUnauthorized {
             unauthorized = true
             error = nil
+        } catch is CancellationError {
+            // The caller went away (a drawer closed, a pull abandoned), which is
+            // not a failure to show anybody: whatever is on screen stays there,
+            // and the next trigger loads again. Without this the cancellation a
+            // cancelled request now reports surfaces as "Could not load your
+            // chats" the moment the task is cancelled instead of after the whole
+            // retry ladder.
         } catch {
             self.error = error
         }

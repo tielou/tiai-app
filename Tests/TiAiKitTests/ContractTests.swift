@@ -215,6 +215,10 @@ struct ModelDecodingTests {
     }
 
     @Test func chatListDecodesWithMissingOptionalFields() throws {
+        // Row 0 of this fixture carries `pinned`, which the real list endpoint
+        // never sends (its row model has no such field) — it is here to prove
+        // the key is read when present and defaulted when not. The drawer does
+        // not trust it; see `ChatListSections`.
         let chats: [ChatSummary] = try Fixture.decode([ChatSummary].self, "chats-list.json")
         #expect(chats.count == 2)
         #expect(chats[0].pinned)
@@ -222,6 +226,30 @@ struct ModelDecodingTests {
         // The second row has no pinned/archived keys at all.
         #expect(chats[1].pinned == false)
         #expect(chats[1].updatedAt > .distantPast)
+    }
+
+    /// What `/chats/pinned` actually returns — `ChatTitleIdResponse`, which has
+    /// no `pinned` key, because every row in it is pinned by definition. That
+    /// absence is the whole reason the drawer asks two endpoints instead of one,
+    /// so the fixture keeps it and this test keeps the fixture honest.
+    @Test func pinnedListDecodesWithoutAPinnedKey() throws {
+        let json = try #require(Fixture.string("chats-pinned.json").data(using: .utf8))
+        let rows = try JSONDecoder().decode([JSONValue].self, from: json)
+        #expect(rows.count == 2)
+        for row in rows {
+            #expect(row.objectValue?["pinned"] == nil)
+        }
+
+        let chats: [ChatSummary] = try Fixture.decode([ChatSummary].self, "chats-pinned.json")
+        // Deliberately ids the list fixture does not have: `/chats/list`
+        // excludes pinned rows, so the drawer's two groups are disjoint on a
+        // real server and the fixtures model that rather than the shortcut.
+        #expect(chats.map(\.id) == ["0d1b7e88-3333-4aec-9b0e-0a1b2c3d4e60", "another-pinned-chat"])
+        // Decodes to false, which is why the drawer cannot read the flag off
+        // these rows and has to know the ids instead.
+        #expect(chats.allSatisfy { !$0.pinned })
+        #expect(chats[0].snippet == "Q3 draft, second pass")
+        #expect(chats[1].lastReadAt == nil)
     }
 
     /// `enable_websocket` is inside `features`, not at the root. Reading it from
@@ -393,6 +421,48 @@ struct RequestTests {
         transport.body = Fixture.data("chats-list.json")
         _ = try await client(transport).chatList()
         #expect(transport.lastRequest?.value(forHTTPHeaderField: "Authorization") == "Bearer tok")
+    }
+
+    /// The drawer's Pinned section is built from this route, and it is the only
+    /// one that knows which chats are pinned — `/chats/list` has no `pinned`
+    /// field to sort by. The path is the whole contract.
+    @Test func pinnedChatsAsksThePinnedRoute() async throws {
+        let transport = RecordingTransport()
+        transport.body = Fixture.data("chats-pinned.json")
+        let chats = try await client(transport).pinnedChats()
+        #expect(transport.lastRequest?.httpMethod == "GET")
+        #expect(transport.lastRequest?.url?.path == "/api/v1/chats/pinned")
+        #expect(chats.count == 2)
+    }
+
+    /// Pin is a TOGGLE server-side: one route, no separate unpin, no body. A
+    /// client that sent `{"pinned": true}` would un-pin on the second tap, and
+    /// a client that guessed a `/unpin` route would 404.
+    @Test func togglePinnedPostsToThePinRouteWithNoBody() async throws {
+        let transport = RecordingTransport()
+        transport.body = Fixture.data("chat-detail.json")
+        _ = try await client(transport).togglePinned(id: "c1")
+        #expect(transport.lastRequest?.httpMethod == "POST")
+        #expect(transport.lastRequest?.url?.path == "/api/v1/chats/c1/pin")
+        #expect(transport.lastRequest?.httpBody == nil)
+        #expect(transport.lastRequest?.url?.query == nil)
+    }
+
+    /// `include_pinned` exists on `/chats/list` and is deliberately not used.
+    /// It only drops the server's exclude-pinned filter; the row model still
+    /// has no `pinned` field, so pinned chats would arrive in Recents
+    /// indistinguishable from everything else — visible, unlabelled, and
+    /// impossible to tell which row to unpin. The ids come from
+    /// `/chats/pinned` instead. This test is here so nobody "fixes" it later.
+    @Test func chatListSendsNoIncludePinnedQueryItem() async throws {
+        let transport = RecordingTransport()
+        transport.body = Fixture.data("chats-list.json")
+        _ = try await client(transport).chatList()
+        let url = try #require(transport.lastRequest?.url)
+        #expect(url.path == "/api/v1/chats/list")
+        let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
+        #expect(items.isEmpty)
+        #expect(!items.contains { $0.name == "include_pinned" })
     }
 
     /// A 401 must arrive as `unauthorized` and not as a decoding failure: this
