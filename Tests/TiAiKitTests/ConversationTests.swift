@@ -339,6 +339,43 @@ private func waitUntil(timeout: Duration = .seconds(2), _ condition: () -> Bool)
 
 private enum ProbeFailure: Error { case timeout }
 
+/// Waits for a polling watch to stop: `count` unchanged for `stableFor` in a
+/// row, and only once it has grown past `mustExceed` (a watch that has not
+/// issued its first poll yet would otherwise look settled). `nil` means it
+/// never stopped within `timeout` — that is the failure the caller guards
+/// against, not a flake.
+///
+/// This exists because "sleep a fixed time, then read the count" is not a way
+/// to wait for a stall: these watches tick every millisecond but their tasks
+/// are starved when the suite runs hot, so the fixed read lands while the
+/// count is still climbing and the assertion fails on correct code (#65).
+@MainActor
+private func settledCount(
+    _ count: () -> Int,
+    mustExceed: Int,
+    stableFor: Duration = .milliseconds(150),
+    timeout: Duration = .seconds(5)
+) async -> Int? {
+    let step: Duration = .milliseconds(25)
+    let deadline = ContinuousClock.now + timeout
+    var last = count()
+    var settled: Duration = .zero
+    while ContinuousClock.now < deadline {
+        try? await Task.sleep(for: step)
+        let now = count()
+        guard now == last else {
+            last = now
+            settled = .zero
+            continue
+        }
+        settled += step
+        // 150 ms of silence is ~150 ticks at the 1 ms interval these tests
+        // set, so a watch that is still grinding cannot look settled.
+        if settled >= stableFor, now > mustExceed { return now }
+    }
+    return nil
+}
+
 extension Dictionary where Key == String {
     /// `null` and absent are different instructions to this server, so the test
     /// has to tell them apart the way JSON does.
@@ -6507,12 +6544,18 @@ private func chatDetailOpen(_ chatID: String, messageID: String, text: String) -
     """.utf8)
     await conversation.load()
     #expect(conversation.phase == .ready)
+    let opened = transport.chatFetchCount
 
     // Let the stall fire, then prove the fetch count has plateaued: a watch
     // that ignored the stall would still be grinding (budget 150 ticks at
     // 1 ms) and the count would keep climbing between the two reads.
-    try await Task.sleep(for: .milliseconds(300))
-    let plateau = transport.chatFetchCount
+    //
+    // The stall is waited for, not slept for (#65).
+    guard let plateau = await settledCount({ transport.chatFetchCount }, mustExceed: opened)
+    else {
+        Issue.record("the silent watch never stopped growing: \(transport.chatFetchCount) GETs and still climbing after 5 s (#55)")
+        return
+    }
     try await Task.sleep(for: .milliseconds(300))
     #expect(transport.chatFetchCount <= plateau + 1,
             "the silent watch never stalled out: \(transport.chatFetchCount - plateau) GETs after the plateau (#55)")
