@@ -32,6 +32,23 @@ public struct ChatSummary: Codable, Equatable, Sendable, Identifiable {
         archived = (try? c.decode(Bool.self, forKey: .archived)) ?? false
         folderID = try? c.decode(String.self, forKey: .folderID)
     }
+
+    /// Mirrors `init(from:)` key for key, with dates as unix seconds — see
+    /// `unixSeconds` for why, and #61 for what happened when this was missing.
+    /// The synthesised version wrote `updatedAt` (the property name) as seconds
+    /// since 2001, which this type's own decoder does not read.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: Keys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(title, forKey: .title)
+        try c.encode(unixSeconds(updatedAt), forKey: .updatedAt)
+        try c.encode(unixSeconds(createdAt), forKey: .createdAt)
+        try c.encodeIfPresent(lastReadAt.map(unixSeconds), forKey: .lastReadAt)
+        try c.encodeIfPresent(snippet, forKey: .snippet)
+        try c.encode(pinned, forKey: .pinned)
+        try c.encode(archived, forKey: .archived)
+        try c.encodeIfPresent(folderID, forKey: .folderID)
+    }
 }
 
 /// A full conversation (`GET /api/v1/chats/{id}`).
@@ -110,6 +127,36 @@ public struct ChatDetail: Codable, Equatable, Sendable {
             }
         }
         if currentID == nil { currentID = currentMessageID }
+    }
+
+    /// Mirrors `init(from:)`, including the nesting: the transcript lives in
+    /// `chat.history.messages` and the decoder reads `tags` from the `chat` blob,
+    /// so a flat top-level `tags` would be a key nothing reads. Without this a
+    /// cached `ChatDetail` came back with zero messages and no branch pointer —
+    /// the same defect as #61, one level down.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: Keys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(title, forKey: .title)
+        try c.encode(unixSeconds(updatedAt), forKey: .updatedAt)
+        try c.encode(unixSeconds(createdAt), forKey: .createdAt)
+        try c.encode(pinned, forKey: .pinned)
+        try c.encode(archived, forKey: .archived)
+        try c.encodeIfPresent(folderID, forKey: .folderID)
+        try c.encodeIfPresent(summary, forKey: .summary)
+        try c.encodeIfPresent(currentMessageID, forKey: .currentMessageID)
+
+        var chat = c.nestedContainer(keyedBy: ChatKeys.self, forKey: .chat)
+        try chat.encode(models, forKey: .models)
+        try chat.encode(tags, forKey: .tags)
+        try chat.encodeIfPresent(variables, forKey: .variables)
+
+        var history = chat.nestedContainer(keyedBy: HistoryKeys.self, forKey: .history)
+        try history.encode(messages, forKey: .messages)
+        // The same fallback the decode side applies, so the pointer leaves in the
+        // place the server keeps it rather than only where the app happened to
+        // copy it.
+        try history.encodeIfPresent(currentID ?? currentMessageID, forKey: .currentId)
     }
 
     /// The branch the server considers current, oldest first.
@@ -275,6 +322,37 @@ public struct ChatMessage: Codable, Equatable, Sendable, Identifiable {
         output = (try? c.decode([JSONValue].self, forKey: .output)) ?? []
     }
 
+    /// Mirrors `init(from:)`. The synthesised encode lost `parentId` and
+    /// `childrenIds` along with the timestamp, which flattened every cached
+    /// transcript (`tree(from:currentID:)` fell back to chronological order) —
+    /// so this is not only about dates.
+    ///
+    /// `done` is written from `doneFlag`, not from `done`: an absent field means
+    /// "still being written" and must stay absent, and `init(from:)` guarantees
+    /// `done == false` implies `doneFlag == false`, so nothing is lost the other
+    /// way. `error` goes out as the bare string the decoder also accepts; the
+    /// `{"content": …}` form is an input shape only, and the in-memory value has
+    /// already been flattened.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: Keys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(role, forKey: .role)
+        try c.encode(content, forKey: .content)
+        try c.encodeIfPresent(parentID, forKey: .parentID)
+        try c.encode(childrenIDs, forKey: .childrenIDs)
+        try c.encodeIfPresent(model, forKey: .model)
+        try c.encodeIfPresent(doneFlag, forKey: .done)
+        try c.encodeIfPresent(error, forKey: .error)
+        try c.encodeIfPresent(timestamp.map(unixSeconds), forKey: .timestamp)
+        try c.encodeIfPresent(sources, forKey: .sources)
+        try c.encodeIfPresent(files, forKey: .files)
+        try c.encodeIfPresent(embeds, forKey: .embeds)
+        try c.encode(statusHistory, forKey: .statusHistory)
+        try c.encodeIfPresent(usage, forKey: .usage)
+        try c.encodeIfPresent(meta, forKey: .meta)
+        try c.encode(output, forKey: .output)
+    }
+
     enum ErrorKeys: String, CodingKey { case content }
 
     /// Walk `parentId` from `currentID` to the root, then reverse.
@@ -383,6 +461,15 @@ public struct StatusEntry: Codable, Equatable, Sendable {
             Date(timeIntervalSince1970: $0 > 1e11 ? $0 / 1000 : $0)
         }
     }
+
+    /// Forced by `ChatMessage`: a status trail that survives the round trip with
+    /// its timestamps as nil is a trail with no ordering left.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: Keys.self)
+        try c.encode(status, forKey: .status)
+        try c.encode(done, forKey: .done)
+        try c.encodeIfPresent(createdAt.map(unixSeconds), forKey: .createdAt)
+    }
 }
 
 public struct TokenUsage: Codable, Equatable, Sendable {
@@ -416,6 +503,18 @@ public struct TokenUsage: Codable, Equatable, Sendable {
         completionTokens = try? c.decode(Int.self, forKey: .completionTokens)
         totalTokens = try? c.decode(Int.self, forKey: .totalTokens)
         completionTokensPerSecond = try? c.decode(Double.self, forKey: .completionTokensPerSecond)
+    }
+
+    /// Not scope creep: `TokenUsage` is nested inside `ChatMessage`, carries the
+    /// identical key mismatch, and decodes every field with `try?` — so without
+    /// an encode side a cached transcript returns an all-nil usage instead of
+    /// failing, which is the exact failure class of #61.
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: Keys.self)
+        try c.encodeIfPresent(promptTokens, forKey: .promptTokens)
+        try c.encodeIfPresent(completionTokens, forKey: .completionTokens)
+        try c.encodeIfPresent(totalTokens, forKey: .totalTokens)
+        try c.encodeIfPresent(completionTokensPerSecond, forKey: .completionTokensPerSecond)
     }
 }
 

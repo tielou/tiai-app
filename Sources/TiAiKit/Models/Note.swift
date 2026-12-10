@@ -52,14 +52,21 @@ public struct Note: Codable, Equatable, Sendable, Identifiable {
         self.createdAt = createdAt
     }
 
+    /// Keys and shape already matched `init(from:)`; what was wrong was the date
+    /// *value* — a default-strategy `Date` is seconds since 2001, which the
+    /// magnitude-inference decoder reads as plausible unix seconds ~31 years
+    /// early. `writeAccess` was not written at all, so a read-only note came back
+    /// editable. This is the encode side of the model, not the save payload (see
+    /// `payload(title:markdown:)`, which sends only `title` and `data`).
     public func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: Keys.self)
         try c.encode(id, forKey: .id)
         try c.encode(title, forKey: .title)
         try c.encodeIfPresent(data, forKey: .data)
         try c.encode(isPinned, forKey: .isPinned)
-        try c.encode(updatedAt, forKey: .updatedAt)
-        try c.encode(createdAt, forKey: .createdAt)
+        try c.encode(writeAccess, forKey: .writeAccess)
+        try c.encode(unixSeconds(updatedAt), forKey: .updatedAt)
+        try c.encode(unixSeconds(createdAt), forKey: .createdAt)
     }
 
     /// Timestamps arrive with no stated unit, and it is not seconds.
