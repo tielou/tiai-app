@@ -41,7 +41,7 @@ public struct ByteStream: AsyncSequence, Sendable {
 public struct URLSessionTransport: APITransport {
     private let session: URLSession
 
-    /// A session with no cache and a long timeout.
+    /// A session with no cache, a long timeout, and no cookies.
     ///
     /// No cache: chat history is revalidated from the server on every list
     /// load, and a cached 304 buys nothing while risking a stale transcript.
@@ -49,6 +49,16 @@ public struct URLSessionTransport: APITransport {
     /// long context (30k tokens ≈ 22 s, 245k ≈ 170 s), and a stream that dies
     /// at 60 s with no explanation is the failure mode this avoids. Cancelling
     /// is the user's job — Stop exists — not the transport's.
+    ///
+    /// No cookies: Open WebUI's CSRF middleware (`utils/asgi_middleware.py`)
+    /// treats a non-GET that carries its `token` cookie without browser headers
+    /// as a cross-site browser request and answers it `403 Invalid request
+    /// origin`. This client authenticates with a bearer token, so the cookie is
+    /// never what authorises it — it is only ever baggage URLSession picked up
+    /// from a sign-in response, plus the one `OAuthWebView` deliberately inserts
+    /// for MCP sign-in (the default website data store shares the cookie store).
+    /// GETs are exempt from that check, which is why a chat list still loads
+    /// while sign-in and every write come back 403.
     public init(session: URLSession = URLSessionTransport.makeSession()) {
         self.session = session
     }
@@ -60,6 +70,11 @@ public struct URLSessionTransport: APITransport {
         config.timeoutIntervalForRequest = 0
         config.timeoutIntervalForResource = 24 * 60 * 60
         config.httpAdditionalHeaders = ["Accept-Encoding": "gzip, deflate"]
+        // See the type comment. Not sending is enough: the middleware looks at
+        // the request, and a request with no cookie and no Origin is not a
+        // browser request as far as it is concerned.
+        config.httpShouldSetCookies = false
+        config.httpCookieAcceptPolicy = .never
         return URLSession(configuration: config)
     }
 
